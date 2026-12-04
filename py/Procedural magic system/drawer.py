@@ -1,528 +1,1483 @@
-#!/usr/bin/env python3
-"""
-drawer.py — a small, reusable SVG drawing editor.
 
-Features
---------
-- Draw lines, circles, and quadratic curves.
-- Select, move, recolor, resize stroke width, and delete objects.
-- Save/load editable projects as .draw.json files.
-- Export the whole canvas or the selected objects as SVG.
-- Import simple SVG files as editable objects/components.
-
-SVG import intentionally supports the common primitives <line>, <circle>,
-<ellipse>, and simple <path> data using M/m, L/l, H/h, V/v, Q/q, C/c and Z/z.
-Unsupported SVG features (stylesheets, filters, clipping, transforms, etc.)
-are ignored. The editor's own SVG exports round-trip cleanly.
-"""
+import tkinter as tk
+from tkinter import filedialog, messagebox
 import json
 import math
-import re
-import tkinter as tk
-from tkinter import colorchooser, filedialog, messagebox, simpledialog
-import xml.etree.ElementTree as ET
-
-BG = "#20242b"
-GRID = "#2b313a"
-FG = "#e8edf2"
-ACCENT = "#6db6ff"
-DEFAULT_STROKE = "#e8edf2"
-DEFAULT_WIDTH = 3
-PROJECT_VERSION = 1
+from pathlib import Path
 
 
-def sample_quadratic(p0, p1, p2, steps=36):
-    points = []
-    for i in range(steps + 1):
-        t = i / steps
-        u = 1 - t
-        x = u*u*p0[0] + 2*u*t*p1[0] + t*t*p2[0]
-        y = u*u*p0[1] + 2*u*t*p1[1] + t*t*p2[1]
-        points.append((x, y))
-    return points
+APP_TITLE = "Infinite Grid Drawer"
+FILE_FORMAT = "infinite-grid-drawing"
+FILE_VERSION = 2
+
+GRID_SPACING = 40
+MIN_ZOOM = 0.08
+MAX_ZOOM = 8.0
+ZOOM_FACTOR = 1.12
+
+STROKE_COLOR = "#20242b"
+STROKE_WIDTH = 2.0
+PREVIEW_COLOR = "#2986e8"
 
 
-def obj_points(obj):
-    kind = obj["type"]
-    if kind == "line":
-        return [obj["start"], obj["end"]]
-    if kind == "circle":
-        x, y = obj["center"]
-        r = obj["radius"]
-        return [(x-r, y-r), (x+r, y+r)]
-    if kind == "curve":
-        return [obj["start"], obj["control"], obj["end"]]
-    return []
+class DrawerApp:
 
-
-def bounds(obj):
-    pts = obj_points(obj)
-    if not pts:
-        return (0, 0, 0, 0)
-    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
-    pad = max(7, float(obj.get("width", DEFAULT_WIDTH)) + 4)
-    return min(xs)-pad, min(ys)-pad, max(xs)+pad, max(ys)+pad
-
-
-def translate(obj, dx, dy):
-    obj = dict(obj)
-    for key in ("start", "end", "control", "center"):
-        if key in obj:
-            obj[key] = [obj[key][0] + dx, obj[key][1] + dy]
-    return obj
-
-
-def svg_color(value):
-    return value if value and value != "none" else "none"
-
-
-def parse_number(value, default=0.0):
-    try:
-        return float(re.match(r"[-+]?(?:\\d*\\.\\d+|\\d+\\.?\\d*)(?:[eE][-+]?\\d+)?", str(value)).group())
-    except Exception:
-        return default
-
-
-def parse_path_data(d, stroke, width):
-    """Read basic SVG path commands into separate editable line/curve objects."""
-    tokens = re.findall(r"[MmLlHhVvQqCcZz]|[-+]?(?:\\d*\\.\\d+|\\d+\\.?\\d*)(?:[eE][-+]?\\d+)?", d)
-    out, i, cmd = [], 0, None
-    current = (0.0, 0.0)
-    sub_start = current
-
-    def nums(n):
-        nonlocal i
-        if i + n > len(tokens):
-            raise ValueError("Incomplete SVG path")
-        vals = [float(v) for v in tokens[i:i+n]]
-        i += n
-        return vals
-
-    while i < len(tokens):
-        if tokens[i].isalpha():
-            cmd = tokens[i]
-            i += 1
-        if cmd is None:
-            break
-        rel = cmd.islower()
-        op = cmd.upper()
-        if op == "Z":
-            if current != sub_start:
-                out.append({"type":"line", "start":list(current), "end":list(sub_start),
-                            "stroke":stroke, "width":width})
-            current = sub_start
-            cmd = None
-            continue
-        if op == "M":
-            x, y = nums(2)
-            if rel: x, y = current[0]+x, current[1]+y
-            current = (x, y)
-            sub_start = current
-            # Subsequent coordinate pairs after M are implicit L.
-            cmd = "l" if rel else "L"
-        elif op == "L":
-            x, y = nums(2)
-            if rel: x, y = current[0]+x, current[1]+y
-            nxt = (x, y)
-            out.append({"type":"line", "start":list(current), "end":list(nxt),
-                        "stroke":stroke, "width":width})
-            current = nxt
-        elif op == "H":
-            x = nums(1)[0]
-            if rel: x += current[0]
-            nxt = (x, current[1])
-            out.append({"type":"line", "start":list(current), "end":list(nxt),
-                        "stroke":stroke, "width":width})
-            current = nxt
-        elif op == "V":
-            y = nums(1)[0]
-            if rel: y += current[1]
-            nxt = (current[0], y)
-            out.append({"type":"line", "start":list(current), "end":list(nxt),
-                        "stroke":stroke, "width":width})
-            current = nxt
-        elif op == "Q":
-            x1, y1, x, y = nums(4)
-            if rel:
-                x1, y1, x, y = x1+current[0], y1+current[1], x+current[0], y+current[1]
-            out.append({"type":"curve", "start":list(current), "control":[x1,y1],
-                        "end":[x,y], "stroke":stroke, "width":width})
-            current = (x, y)
-        elif op == "C":
-            # Cubic SVG curves are approximated by a chain of short editable lines.
-            x1,y1,x2,y2,x,y = nums(6)
-            if rel:
-                x1,y1,x2,y2,x,y = (x1+current[0],y1+current[1],x2+current[0],
-                                    y2+current[1],x+current[0],y+current[1])
-            p0 = current
-            for s in range(1, 25):
-                t=s/24; u=1-t
-                px=u**3*p0[0]+3*u*u*t*x1+3*u*t*t*x2+t**3*x
-                py=u**3*p0[1]+3*u*u*t*y1+3*u*t*t*y2+t**3*y
-                if s == 1: prev = p0
-                out.append({"type":"line","start":list(prev),"end":[px,py],
-                            "stroke":stroke,"width":width})
-                prev=(px,py)
-            current=(x,y)
-        else:
-            # Unknown command: stop rather than misread the remaining numbers.
-            break
-    return out
-
-
-class Drawer:
     def __init__(self, root):
         self.root = root
-        root.title("SVG Drawer")
-        root.geometry("1100x760")
-        root.minsize(720, 480)
-        self.objects = []
-        self.selected = set()
-        self.tool = "select"
-        self.stroke = DEFAULT_STROKE
-        self.stroke_width = DEFAULT_WIDTH
-        self.project_path = None
-        self.drag_start = None
-        self.preview_id = None
-        self.curve_points = []
-        self.status = tk.StringVar(value="Select an object, or choose a drawing tool.")
-        self._build_ui()
+        self.root.title(APP_TITLE)
+        self.root.geometry("1100x750")
+        self.root.minsize(500, 350)
+
+        # Camera
+        self.camera_x = 0.0
+        self.camera_y = 0.0
+        self.zoom = 1.0
+
+        # Document
+        self.structures = []
+        self.current_file = None
+
+        # Drawing
+        self.mode = "freehand"
+        self.current_stroke = None
+        self.operation_points = []
+
+        # Importing
+        self.pending_import = None
+        self.import_scale = 1.0
+
+        # Mouse
+        self.space_down = False
+        self.drag_mode = None
+        self.last_mouse = None
+        self.mouse_x = 0
+        self.mouse_y = 0
+
+        self.build_ui()
+        self.bind_events()
         self.redraw()
 
-    def _build_ui(self):
-        toolbar = tk.Frame(self.root, bg="#171a20", padx=8, pady=7)
-        toolbar.pack(side="top", fill="x")
-        tools = [("Select", "select"), ("Line", "line"), ("Circle", "circle"), ("Curve", "curve")]
-        self.tool_buttons = {}
-        for label, name in tools:
-            b = tk.Button(toolbar, text=label, command=lambda n=name:self.set_tool(n),
-                          relief="flat", padx=12, pady=5, bg="#343b46", fg=FG,
-                          activebackground="#465365", activeforeground="white")
-            b.pack(side="left", padx=3)
-            self.tool_buttons[name] = b
-        tk.Label(toolbar, text="  Stroke", bg="#171a20", fg=FG).pack(side="left")
-        tk.Button(toolbar, text="Choose", command=self.choose_color, bg="#343b46",
-                  fg=FG, relief="flat").pack(side="left", padx=3)
-        self.color_swatch = tk.Label(toolbar, bg=self.stroke, width=3, relief="sunken")
-        self.color_swatch.pack(side="left", padx=3)
-        tk.Label(toolbar, text="Width", bg="#171a20", fg=FG).pack(side="left", padx=(8,0))
-        self.width_var = tk.StringVar(value=str(self.stroke_width))
-        tk.Spinbox(toolbar, from_=1, to=30, width=4, textvariable=self.width_var,
-                   command=self.apply_width, bg="#343b46", fg=FG,
-                   buttonbackground="#465365").pack(side="left", padx=3)
-        tk.Button(toolbar, text="Delete", command=self.delete_selected, bg="#633d45",
-                  fg="white", relief="flat").pack(side="left", padx=(12,3))
+    # ==================================================
+    # UI
+    # ==================================================
 
-        menu = tk.Frame(self.root, bg="#252a32", padx=8, pady=5)
-        menu.pack(side="top", fill="x")
-        actions = [
-            ("New", self.new_project), ("Open project", self.open_project),
-            ("Save project", self.save_project), ("Import SVG", self.import_svg),
-            ("Export SVG", self.export_svg), ("Save selection as SVG", self.export_selection),
-        ]
-        for label, fn in actions:
-            tk.Button(menu, text=label, command=fn, bg="#343b46", fg=FG,
-                      relief="flat", padx=8).pack(side="left", padx=3)
+    def build_ui(self):
 
-        self.canvas = tk.Canvas(self.root, bg=BG, highlightthickness=0, cursor="crosshair")
-        self.canvas.pack(fill="both", expand=True)
-        self.canvas.bind("<Button-1>", self.on_press)
-        self.canvas.bind("<B1-Motion>", self.on_drag)
-        self.canvas.bind("<ButtonRelease-1>", self.on_release)
-        self.canvas.bind("<Double-Button-1>", self.finish_curve)
-        self.root.bind("<Delete>", lambda e:self.delete_selected())
-        self.root.bind("<Control-s>", lambda e:self.save_project())
-        self.root.bind("<Control-o>", lambda e:self.open_project())
-        tk.Label(self.root, textvariable=self.status, anchor="w", bg="#171a20",
-                 fg="#c8d0da", padx=9, pady=5).pack(side="bottom", fill="x")
-        self.set_tool("select")
+        toolbar = tk.Frame(self.root, padx=6, pady=6)
+        toolbar.pack(side=tk.TOP, fill=tk.X)
 
-    def set_tool(self, name):
-        self.tool = name
-        for key, button in self.tool_buttons.items():
-            button.configure(bg=ACCENT if key == name else "#343b46",
-                             fg="#101820" if key == name else FG)
-        self.curve_points = []
-        self.status.set({
-            "select":"Select and drag objects to move them. Shift-click to add/remove selection.",
-            "line":"Drag from the line's start point to its end point.",
-            "circle":"Drag from the circle's centre to its edge.",
-            "curve":"Click start, click control point, then click end. Double-click to cancel."
-        }[name])
-        self.canvas.configure(cursor="arrow" if name == "select" else "crosshair")
+        tk.Button(
+            toolbar, text="New", command=self.new_drawing
+        ).pack(side=tk.LEFT)
 
-    def choose_color(self):
-        result = colorchooser.askcolor(color=self.stroke, title="Choose stroke color")
-        if result and result[1]:
-            self.stroke = result[1]
-            self.color_swatch.configure(bg=self.stroke)
-            for i in self.selected:
-                self.objects[i]["stroke"] = self.stroke
-            self.redraw()
+        tk.Button(
+            toolbar, text="Open", command=self.load_drawing
+        ).pack(side=tk.LEFT, padx=3)
 
-    def apply_width(self):
-        try:
-            self.stroke_width = max(1, min(30, int(self.width_var.get())))
-        except ValueError:
-            self.width_var.set(str(self.stroke_width))
-            return
-        for i in self.selected:
-            self.objects[i]["width"] = self.stroke_width
+        tk.Button(
+            toolbar, text="Save", command=self.save_drawing
+        ).pack(side=tk.LEFT)
+
+        tk.Button(
+            toolbar, text="Save as", command=self.save_drawing_as
+        ).pack(side=tk.LEFT, padx=3)
+
+        tk.Button(
+            toolbar,
+            text="Import drawing",
+            command=self.import_drawing
+        ).pack(side=tk.LEFT, padx=(8, 3))
+
+        modes = tk.Frame(self.root, padx=6, pady=4)
+        modes.pack(side=tk.TOP, fill=tk.X)
+
+        self.mode_buttons = {}
+
+        for mode, label in [
+            ("freehand", "Freehand"),
+            ("line", "Line"),
+            ("circle", "Circle"),
+            ("curve", "Curve"),
+        ]:
+
+            button = tk.Button(
+                modes,
+                text=label,
+                command=lambda m=mode: self.set_mode(m)
+            )
+
+            button.pack(side=tk.LEFT, padx=2)
+            self.mode_buttons[mode] = button
+
+        self.status = tk.StringVar()
+
+        tk.Label(
+            modes,
+            textvariable=self.status,
+            anchor="e"
+        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
+
+        self.canvas = tk.Canvas(
+            self.root,
+            background="#fbfcfe",
+            highlightthickness=0,
+            cursor="crosshair"
+        )
+
+        self.canvas.pack(fill=tk.BOTH, expand=True)
+
+        tk.Label(
+            self.root,
+            text=(
+                "Draw: left click/drag | Pan: middle drag or "
+                "Space + left drag | Zoom: wheel | "
+                "Escape: cancel"
+            ),
+            anchor="w",
+            padx=8,
+            pady=5
+        ).pack(side=tk.BOTTOM, fill=tk.X)
+
+        self.update_mode_buttons()
+
+    def bind_events(self):
+
+        self.canvas.bind(
+            "<Configure>",
+            lambda e: self.redraw()
+        )
+
+        self.canvas.bind(
+            "<ButtonPress-1>", self.on_left_down
+        )
+
+        self.canvas.bind(
+            "<B1-Motion>", self.on_left_drag
+        )
+
+        self.canvas.bind(
+            "<ButtonRelease-1>", self.on_left_up
+        )
+
+        self.canvas.bind(
+            "<ButtonPress-2>", self.on_pan_down
+        )
+
+        self.canvas.bind(
+            "<B2-Motion>", self.on_pan_drag
+        )
+
+        self.canvas.bind(
+            "<ButtonRelease-2>", self.on_pan_up
+        )
+
+        self.canvas.bind(
+            "<Motion>", self.on_mouse_move
+        )
+
+        self.canvas.bind(
+            "<Button-4>",
+            lambda e: self.zoom_at(
+                e.x, e.y, ZOOM_FACTOR
+            )
+        )
+
+        self.canvas.bind(
+            "<Button-5>",
+            lambda e: self.zoom_at(
+                e.x, e.y, 1 / ZOOM_FACTOR
+            )
+        )
+
+        self.canvas.bind(
+            "<MouseWheel>", self.on_mousewheel
+        )
+
+        self.root.bind_all(
+            "<KeyPress-space>", self.on_space_down
+        )
+
+        self.root.bind_all(
+            "<KeyRelease-space>", self.on_space_up
+        )
+
+        self.root.bind_all(
+            "<Escape>", lambda e: self.cancel_operation()
+        )
+
+        self.root.bind_all(
+            "<Control-s>", lambda e: self.save_drawing()
+        )
+
+        self.root.bind_all(
+            "<Control-o>", lambda e: self.load_drawing()
+        )
+
+        self.root.bind_all(
+            "<Control-i>", lambda e: self.import_drawing()
+        )
+
+        self.root.bind_all(
+            "<Control-n>", lambda e: self.new_drawing()
+        )
+
+    # ==================================================
+    # MODES
+    # ==================================================
+
+    def set_mode(self, mode):
+
+        self.cancel_operation()
+
+        self.mode = mode
+        self.update_mode_buttons()
         self.redraw()
 
-    def _event_point(self, event):
-        return (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+    def update_mode_buttons(self):
 
-    def on_press(self, event):
-        p = self._event_point(event)
-        if self.tool == "select":
-            hit = self.hit_test(p)
-            if hit is None:
-                if not (event.state & 0x0001):
-                    self.selected.clear()
-            elif event.state & 0x0001:
-                if hit in self.selected: self.selected.remove(hit)
-                else: self.selected.add(hit)
+        for mode, button in self.mode_buttons.items():
+
+            if mode == self.mode:
+                button.configure(
+                    relief=tk.SUNKEN,
+                    background="#cce4ff"
+                )
             else:
-                if hit not in self.selected:
-                    self.selected = {hit}
-            self.drag_start = p
+                button.configure(
+                    relief=tk.RAISED,
+                    background="#f0f0f0"
+                )
+
+    # ==================================================
+    # COORDINATES
+    # ==================================================
+
+    def screen_to_world(self, sx, sy):
+
+        width = max(self.canvas.winfo_width(), 1)
+        height = max(self.canvas.winfo_height(), 1)
+
+        wx = self.camera_x + (
+            sx - width / 2
+        ) / self.zoom
+
+        wy = self.camera_y + (
+            sy - height / 2
+        ) / self.zoom
+
+        return wx, wy
+
+    def world_to_screen(self, wx, wy):
+
+        width = max(self.canvas.winfo_width(), 1)
+        height = max(self.canvas.winfo_height(), 1)
+
+        sx = width / 2 + (
+            wx - self.camera_x
+        ) * self.zoom
+
+        sy = height / 2 + (
+            wy - self.camera_y
+        ) * self.zoom
+
+        return sx, sy
+
+    # ==================================================
+    # MOUSE INPUT
+    # ==================================================
+
+    def on_mouse_move(self, event):
+
+        self.mouse_x = event.x
+        self.mouse_y = event.y
+
+        if self.pending_import or self.operation_points:
             self.redraw()
+
+    def on_left_down(self, event):
+
+        if self.space_down:
+            self.drag_mode = "pan"
+            self.last_mouse = (event.x, event.y)
             return
-        if self.tool == "curve":
-            self.curve_points.append(p)
-            if len(self.curve_points) == 1:
-                self.status.set("Now click the curve's control point.")
-            elif len(self.curve_points) == 2:
-                self.status.set("Now click the curve's end point.")
-            elif len(self.curve_points) == 3:
-                self.objects.append({"type":"curve", "start":list(self.curve_points[0]),
-                    "control":list(self.curve_points[1]), "end":list(self.curve_points[2]),
-                    "stroke":self.stroke, "width":self.stroke_width})
-                self.curve_points = []
-                self.redraw()
-                self.status.set("Curve added. Click start to draw another.")
+
+        if self.pending_import is not None:
+
+            self.place_imported_drawing(event)
             return
-        self.drag_start = p
-        self._draw_preview(p, p)
 
-    def on_drag(self, event):
-        p = self._event_point(event)
-        if self.tool == "select" and self.drag_start and self.selected:
-            dx, dy = p[0]-self.drag_start[0], p[1]-self.drag_start[1]
-            if dx or dy:
-                self.objects = [translate(o, dx, dy) if i in self.selected else o
-                                for i, o in enumerate(self.objects)]
-                self.drag_start = p
-                self.redraw()
-        elif self.tool in ("line", "circle") and self.drag_start:
-            self._draw_preview(self.drag_start, p)
+        if self.mode == "freehand":
+            self.start_freehand(event)
 
-    def on_release(self, event):
-        if self.tool not in ("line", "circle") or not self.drag_start:
-            self.drag_start = None
-            return
-        a, b = self.drag_start, self._event_point(event)
-        if math.hypot(a[0] - b[0], a[1] - b[1]) > 2:
-            if self.tool == "line":
-                obj = {"type":"line","start":list(a),"end":list(b)}
-            else:
-                obj = {"type":"circle","center":list(a),"radius":math.hypot(a[0] - b[0], a[1] - b[1])}
-            obj.update(stroke=self.stroke, width=self.stroke_width)
-            self.objects.append(obj)
-        self.drag_start = None
-        self.redraw()
-
-    def finish_curve(self, event):
-        if self.tool == "curve" and self.curve_points:
-            self.curve_points = []
-            self.redraw()
-            self.status.set("Curve cancelled.")
-
-    def _draw_preview(self, a, b):
-        if self.preview_id:
-            self.canvas.delete(self.preview_id)
-        if self.tool == "line":
-            self.preview_id = self.canvas.create_line(*a, *b, fill=self.stroke,
-                width=self.stroke_width, dash=(5,3))
         else:
-            r = math.hypot(a[0] - b[0], a[1] - b[1])
-            self.preview_id = self.canvas.create_oval(a[0]-r,a[1]-r,a[0]+r,a[1]+r,
-                outline=self.stroke, width=self.stroke_width, dash=(5,3))
+            self.add_operation_point(event)
 
-    def hit_test(self, p):
-        # Topmost object wins. Use a forgiving bounding-box hit region.
-        for i in range(len(self.objects)-1, -1, -1):
-            x1,y1,x2,y2 = bounds(self.objects[i])
-            if x1 <= p[0] <= x2 and y1 <= p[1] <= y2:
-                return i
-        return None
+    def on_left_drag(self, event):
 
-    def delete_selected(self):
-        if not self.selected: return
-        self.objects = [o for i,o in enumerate(self.objects) if i not in self.selected]
-        self.selected.clear()
+        if self.drag_mode == "pan":
+            self.pan_to(event.x, event.y)
+            return
+
+        if self.mode == "freehand" and self.current_stroke:
+            self.add_freehand_point(event)
+
+    def on_left_up(self, event):
+
+        if self.drag_mode == "pan":
+            self.drag_mode = None
+            self.last_mouse = None
+            return
+
+        if self.mode == "freehand":
+            self.current_stroke = None
+
+    # ==================================================
+    # FREEHAND
+    # ==================================================
+
+    def start_freehand(self, event):
+
+        wx, wy = self.screen_to_world(
+            event.x, event.y
+        )
+
+        structure = {
+            "id": self.next_structure_id(),
+            "anchor": [wx, wy],
+            "scale": 1.0,
+
+            "geometry": {
+                "type": "polyline",
+                "points": [[0.0, 0.0]]
+            },
+
+            "style": {
+                "color": STROKE_COLOR,
+                "width": STROKE_WIDTH
+            }
+        }
+
+        self.structures.append(structure)
+        self.current_stroke = structure
+
         self.redraw()
+
+    def add_freehand_point(self, event):
+
+        wx, wy = self.screen_to_world(
+            event.x, event.y
+        )
+
+        ax, ay = self.current_stroke["anchor"]
+
+        point = [wx - ax, wy - ay]
+
+        points = self.current_stroke[
+            "geometry"
+        ]["points"]
+
+        previous = points[-1]
+
+        distance = math.hypot(
+            point[0] - previous[0],
+            point[1] - previous[1]
+        )
+
+        if distance >= 0.5:
+            points.append(point)
+            self.redraw()
+
+    # ==================================================
+    # GEOMETRIC PRIMITIVES
+    # ==================================================
+
+    def add_operation_point(self, event):
+
+        wx, wy = self.screen_to_world(
+            event.x, event.y
+        )
+
+        self.operation_points.append([wx, wy])
+
+        required_points = {
+            "line": 2,
+            "circle": 2,
+            "curve": 3
+        }
+
+        if len(self.operation_points) >= required_points[self.mode]:
+            self.finish_geometric_structure()
+
+        self.redraw()
+
+    def finish_geometric_structure(self):
+
+        points = self.operation_points
+
+        anchor = points[0]
+
+        local_points = [
+            [p[0] - anchor[0], p[1] - anchor[1]]
+            for p in points
+        ]
+
+        if self.mode == "line":
+
+            geometry = {
+                "type": "line",
+                "points": local_points
+            }
+
+        elif self.mode == "circle":
+
+            dx, dy = local_points[1]
+
+            radius = math.hypot(dx, dy)
+
+            geometry = {
+                "type": "circle",
+                "radius": radius
+            }
+
+        elif self.mode == "curve":
+
+            geometry = {
+                "type": "bezier",
+                "points": local_points
+            }
+
+        else:
+            return
+
+        structure = {
+            "id": self.next_structure_id(),
+            "anchor": anchor,
+            "scale": 1.0,
+            "geometry": geometry,
+            "style": {
+                "color": STROKE_COLOR,
+                "width": STROKE_WIDTH
+            }
+        }
+
+        self.structures.append(structure)
+
+        self.operation_points = []
+
+        self.redraw()
+
+    # ==================================================
+    # LIVE PREVIEW
+    # ==================================================
+
+    def draw_preview(self):
+
+        if self.pending_import is not None:
+
+            wx, wy = self.screen_to_world(
+                self.mouse_x, self.mouse_y
+            )
+
+            # First click position is the new drawing anchor.
+            anchor = self.pending_import["preview_anchor"]
+
+            if anchor is None:
+
+                # Before choosing the anchor, follow the cursor.
+                preview_x, preview_y = wx, wy
+                self.import_scale = 1.0
+
+            else:
+
+                # After choosing the anchor, mouse distance controls scale.
+                preview_x, preview_y = anchor
+
+                anchor_sx, anchor_sy = self.world_to_screen(
+                    preview_x, preview_y
+                )
+
+                distance = math.hypot(
+                    self.mouse_x - anchor_sx,
+                    self.mouse_y - anchor_sy
+                )
+
+                # 100 pixels = scale 1.0
+                self.import_scale = max(0.01, distance / 100)
+
+            original_anchor = self.pending_import["original_anchor"]
+
+            for original in self.pending_import["structures"]:
+
+                structure = json.loads(json.dumps(original))
+
+                old_x, old_y = structure["anchor"]
+
+                structure["anchor"] = [
+                    preview_x + (old_x - original_anchor[0]) * self.import_scale,
+                    preview_y + (old_y - original_anchor[1]) * self.import_scale
+                ]
+
+                structure["scale"] = (
+                    structure.get("scale", 1.0) * self.import_scale
+                )
+
+                self.draw_structure_preview(structure)
+
+            sx, sy = self.world_to_screen(preview_x, preview_y)
+
+            self.canvas.create_oval(
+                sx - 5, sy - 5,
+                sx + 5, sy + 5,
+                outline=PREVIEW_COLOR,
+                width=2
+            )
+
+            self.canvas.create_text(
+                sx + 12, sy - 12,
+                text=f"Scale: {self.import_scale:.2f}x",
+                fill=PREVIEW_COLOR,
+                anchor="sw"
+            )
+
+            return
+
+
+        if not self.operation_points:
+            return
+
+        points = self.operation_points
+
+        mx, my = self.screen_to_world(
+            self.mouse_x, self.mouse_y
+        )
+
+        if self.mode == "line":
+
+            if len(points) == 1:
+                self.draw_preview_line(
+                    points[0], [mx, my]
+                )
+
+        elif self.mode == "circle":
+
+            if len(points) == 1:
+
+                center = points[0]
+
+                radius = math.hypot(
+                    mx - center[0],
+                    my - center[1]
+                )
+
+                self.draw_preview_circle(
+                    center, radius
+                )
+
+        elif self.mode == "curve":
+
+            if len(points) == 1:
+
+                self.draw_preview_line(
+                    points[0], [mx, my]
+                )
+
+            elif len(points) == 2:
+
+                self.draw_preview_bezier(
+                    points[0],
+                    points[1],
+                    [mx, my]
+                )
+
+        # Display selected anchor points.
+        for point in points:
+
+            sx, sy = self.world_to_screen(
+                point[0], point[1]
+            )
+
+            self.canvas.create_oval(
+                sx - 4, sy - 4,
+                sx + 4, sy + 4,
+                fill=PREVIEW_COLOR,
+                outline="white"
+            )
+
+    def draw_preview_line(self, a, b):
+
+        x1, y1 = self.world_to_screen(*a)
+        x2, y2 = self.world_to_screen(*b)
+
+        self.canvas.create_line(
+            x1, y1, x2, y2,
+            fill=PREVIEW_COLOR,
+            width=2,
+            dash=(5, 3)
+        )
+
+    def draw_preview_circle(self, center, radius):
+
+        cx, cy = self.world_to_screen(*center)
+
+        r = radius * self.zoom
+
+        self.canvas.create_oval(
+            cx - r, cy - r,
+            cx + r, cy + r,
+            outline=PREVIEW_COLOR,
+            width=2,
+            dash=(5, 3)
+        )
+
+    def draw_preview_bezier(self, start, control, end):
+
+        points = self.calculate_bezier(
+            start, control, end
+        )
+
+        coords = []
+
+        for x, y in points:
+
+            sx, sy = self.world_to_screen(x, y)
+
+            coords.extend([sx, sy])
+
+        self.canvas.create_line(
+            *coords,
+            fill=PREVIEW_COLOR,
+            width=2,
+            dash=(5, 3)
+        )
+
+        # Show control polygon.
+        self.draw_preview_line(start, control)
+        self.draw_preview_line(control, end)
+
+
+    def draw_structure_preview(self, structure):
+
+        anchor_x, anchor_y = structure["anchor"]
+
+        scale = structure.get("scale", 1.0)
+
+        geometry = structure["geometry"]
+        kind = geometry["type"]
+
+        style = structure.get("style", {})
+
+        color = PREVIEW_COLOR
+        line_width = max(
+            1,
+            style.get("width", STROKE_WIDTH)
+        )
+
+        def transform(point):
+
+            wx = anchor_x + point[0] * scale
+            wy = anchor_y + point[1] * scale
+
+            return self.world_to_screen(wx, wy)
+
+        if kind in ("polyline", "line"):
+
+            points = [
+                transform(p)
+                for p in geometry["points"]
+            ]
+
+            if len(points) >= 2:
+
+                coords = []
+
+                for x, y in points:
+                    coords.extend([x, y])
+
+                self.canvas.create_line(
+                    *coords,
+                    fill=color,
+                    width=line_width,
+                    dash=(5, 3)
+                )
+
+        elif kind == "circle":
+
+            cx, cy = transform([0, 0])
+
+            radius = (
+                geometry["radius"] * scale * self.zoom
+            )
+
+            self.canvas.create_oval(
+                cx - radius, cy - radius,
+                cx + radius, cy + radius,
+                outline=color,
+                width=line_width,
+                dash=(5, 3)
+            )
+
+        elif kind == "bezier":
+
+            points = geometry["points"]
+
+            world_points = [
+                [
+                    anchor_x + p[0] * scale,
+                    anchor_y + p[1] * scale
+                ]
+                for p in points
+            ]
+
+            curve = self.calculate_bezier(
+                world_points[0],
+                world_points[1],
+                world_points[2]
+            )
+
+            coords = []
+
+            for point in curve:
+
+                sx, sy = self.world_to_screen(*point)
+
+                coords.extend([sx, sy])
+
+            self.canvas.create_line(
+                *coords,
+                fill=color,
+                width=line_width,
+                dash=(5, 3)
+            )
+
+
+    # ==================================================
+    # BEZIER MATHEMATICS
+    # ==================================================
+
+    @staticmethod
+    def calculate_bezier(start, control, end, steps=40):
+
+        result = []
+
+        for i in range(steps + 1):
+
+            t = i / steps
+            u = 1 - t
+
+            x = (
+                u * u * start[0]
+                + 2 * u * t * control[0]
+                + t * t * end[0]
+            )
+
+            y = (
+                u * u * start[1]
+                + 2 * u * t * control[1]
+                + t * t * end[1]
+            )
+
+            result.append([x, y])
+
+        return result
+
+    # ==================================================
+    # IMPORT STRUCTURE
+    # ==================================================
+
+    
+    def import_drawing(self):
+
+        filename = filedialog.askopenfilename(
+            title="Import drawing",
+            filetypes=[
+                ("Drawing files", "*.json"),
+                ("All files", "*.*")
+            ]
+        )
+
+        if not filename:
+            return
+
+        try:
+
+            with open(filename, "r", encoding="utf-8") as file:
+                data = json.load(file)
+
+            if data.get("format") != FILE_FORMAT:
+                raise ValueError("Unsupported drawing format.")
+
+            structures = data.get("structures")
+
+            if not isinstance(structures, list) or not structures:
+                raise ValueError("The drawing contains no structures.")
+
+            self.validate_structures(structures)
+
+            # Deep copy the entire drawing geometry.
+            imported_structures = json.loads(
+                json.dumps(structures)
+            )
+
+            # Calculate the center of the imported drawing's bounding box.
+            min_x, min_y, max_x, max_y = self.get_drawing_bounds(
+                imported_structures
+            )
+
+            anchor_x = (min_x + max_x) / 2
+            anchor_y = (min_y + max_y) / 2
+
+            self.pending_import = {
+                "structures": imported_structures,
+                "original_anchor": [anchor_x, anchor_y],
+                "preview_anchor": None
+            }
+
+            self.import_scale = 1.0
+
+            self.status.set(
+                "Move mouse to position anchor and scale. "
+                "Left-click to place, Escape to cancel."
+            )
+
+            self.redraw()
+
+        except (
+            OSError,
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            KeyError
+        ) as error:
+
+            messagebox.showerror("Import failed", str(error))
+
+
+    def get_drawing_bounds(self, structures):
+
+        min_x = float("inf")
+        min_y = float("inf")
+        max_x = float("-inf")
+        max_y = float("-inf")
+
+        for structure in structures:
+
+            ax, ay = structure["anchor"]
+            scale = structure.get("scale", 1.0)
+
+            geometry = structure["geometry"]
+            kind = geometry["type"]
+
+            points = []
+
+            if kind in ("polyline", "line", "bezier"):
+                points = geometry["points"]
+
+            elif kind == "circle":
+
+                radius = geometry["radius"]
+
+                points = [
+                    [-radius, -radius],
+                    [radius, radius]
+                ]
+
+            for px, py in points:
+
+                x = ax + px * scale
+                y = ay + py * scale
+
+                min_x = min(min_x, x)
+                min_y = min(min_y, y)
+
+                max_x = max(max_x, x)
+                max_y = max(max_y, y)
+
+        if min_x == float("inf"):
+            return 0, 0, 0, 0
+
+        return min_x, min_y, max_x, max_y
+
+
+    def place_imported_drawing(self, event):
+
+        wx, wy = self.screen_to_world(
+            event.x, event.y
+        )
+
+        # First click: establish anchor.
+        if self.pending_import["preview_anchor"] is None:
+
+            self.pending_import["preview_anchor"] = [wx, wy]
+
+            self.status.set(
+                "Move mouse to scale the drawing. "
+                "Left-click again to confirm."
+            )
+
+            self.redraw()
+            return
+
+        # Second click: confirm placement.
+        anchor_x, anchor_y = self.pending_import["preview_anchor"]
+
+        original_anchor = self.pending_import["original_anchor"]
+
+        scale = self.import_scale
+
+        for original in self.pending_import["structures"]:
+
+            structure = json.loads(json.dumps(original))
+
+            old_x, old_y = structure["anchor"]
+
+            structure["anchor"] = [
+                anchor_x + (old_x - original_anchor[0]) * scale,
+                anchor_y + (old_y - original_anchor[1]) * scale
+            ]
+
+            structure["scale"] = (
+                structure.get("scale", 1.0) * scale
+            )
+
+            structure["id"] = self.next_structure_id()
+
+            self.structures.append(structure)
+
+        self.pending_import = None
+        self.import_scale = 1.0
+
+        self.status.set("Drawing imported successfully.")
+
+        self.redraw()
+
+    # ==================================================
+    # PAN AND ZOOM
+    # ==================================================
+
+    def on_pan_down(self, event):
+
+        self.drag_mode = "pan"
+        self.last_mouse = (event.x, event.y)
+
+    def on_pan_drag(self, event):
+
+        if self.drag_mode == "pan":
+            self.pan_to(event.x, event.y)
+
+    def on_pan_up(self, event):
+
+        self.drag_mode = None
+        self.last_mouse = None
+
+    def pan_to(self, sx, sy):
+
+        if self.last_mouse is None:
+            self.last_mouse = (sx, sy)
+            return
+
+        old_x, old_y = self.last_mouse
+
+        self.camera_x -= (sx - old_x) / self.zoom
+        self.camera_y -= (sy - old_y) / self.zoom
+
+        self.last_mouse = (sx, sy)
+
+        self.redraw()
+
+    def on_mousewheel(self, event):
+
+        factor = (
+            ZOOM_FACTOR
+            if event.delta > 0
+            else 1 / ZOOM_FACTOR
+        )
+
+        self.zoom_at(event.x, event.y, factor)
+
+    def zoom_at(self, sx, sy, factor):
+
+        old_x, old_y = self.screen_to_world(sx, sy)
+
+        self.zoom = max(
+            MIN_ZOOM,
+            min(MAX_ZOOM, self.zoom * factor)
+        )
+
+        width = max(self.canvas.winfo_width(), 1)
+        height = max(self.canvas.winfo_height(), 1)
+
+        self.camera_x = old_x - (
+            sx - width / 2
+        ) / self.zoom
+
+        self.camera_y = old_y - (
+            sy - height / 2
+        ) / self.zoom
+
+        self.redraw()
+
+    def on_space_down(self, event):
+
+        self.space_down = True
+
+    def on_space_up(self, event):
+
+        self.space_down = False
+
+    # ==================================================
+    # RENDERING
+    # ==================================================
 
     def redraw(self):
+
+        if not hasattr(self, "canvas"):
+            return
+
         self.canvas.delete("all")
-        w, h = max(1,self.canvas.winfo_width()), max(1,self.canvas.winfo_height())
-        for x in range(0, w, 40): self.canvas.create_line(x,0,x,h,fill=GRID)
-        for y in range(0, h, 40): self.canvas.create_line(0,y,w,y,fill=GRID)
-        for i, obj in enumerate(self.objects):
-            self.draw_object(obj)
-            if i in self.selected:
-                x1,y1,x2,y2 = bounds(obj)
-                self.canvas.create_rectangle(x1,y1,x2,y2,outline=ACCENT,dash=(3,3))
-        if self.curve_points:
-            for p in self.curve_points:
-                self.canvas.create_oval(p[0]-4,p[1]-4,p[0]+4,p[1]+4,fill=ACCENT,outline="")
-            if len(self.curve_points) >= 2:
-                self.canvas.create_line(*self.curve_points[0],*self.curve_points[1],
-                                        fill=ACCENT,dash=(3,3))
 
-    def draw_object(self, obj):
-        color, width = obj.get("stroke", DEFAULT_STROKE), obj.get("width", DEFAULT_WIDTH)
-        if obj["type"] == "line":
-            self.canvas.create_line(*obj["start"], *obj["end"], fill=color, width=width,
-                                    capstyle=tk.ROUND)
-        elif obj["type"] == "circle":
-            x,y = obj["center"]; r=obj["radius"]
-            self.canvas.create_oval(x-r,y-r,x+r,y+r,outline=color,width=width)
-        elif obj["type"] == "curve":
-            pts = sample_quadratic(obj["start"],obj["control"],obj["end"])
-            flat = [v for p in pts for v in p]
-            self.canvas.create_line(*flat,fill=color,width=width,smooth=True,
-                                    splinesteps=24,capstyle=tk.ROUND)
+        width = max(self.canvas.winfo_width(), 1)
+        height = max(self.canvas.winfo_height(), 1)
 
-    def _svg(self, objects):
-        if not objects:
-            return '<svg xmlns="http://www.w3.org/2000/svg" width="800" height="600" viewBox="0 0 800 600"/>\\n'
-        all_pts = [p for o in objects for p in obj_points(o)]
-        minx=min(p[0] for p in all_pts); miny=min(p[1] for p in all_pts)
-        maxx=max(p[0] for p in all_pts); maxy=max(p[1] for p in all_pts)
-        pad=24
-        x0,y0=min(0,minx-pad),min(0,miny-pad)
-        width=max(1,maxx+pad-x0); height=max(1,maxy+pad-y0)
-        lines=[f'<svg xmlns="http://www.w3.org/2000/svg" width="{width:g}" height="{height:g}" viewBox="{x0:g} {y0:g} {width:g} {height:g}">']
-        for o in objects:
-            c=o.get("stroke",DEFAULT_STROKE); sw=o.get("width",DEFAULT_WIDTH)
-            common=f'stroke="{c}" stroke-width="{sw:g}" fill="none" stroke-linecap="round" stroke-linejoin="round"'
-            if o["type"]=="line":
-                x1,y1=o["start"]; x2,y2=o["end"]
-                lines.append(f'<line x1="{x1:g}" y1="{y1:g}" x2="{x2:g}" y2="{y2:g}" {common}/>')
-            elif o["type"]=="circle":
-                x,y=o["center"]
-                lines.append(f'<circle cx="{x:g}" cy="{y:g}" r="{o["radius"]:g}" {common}/>')
-            elif o["type"]=="curve":
-                x1,y1=o["start"]; cx,cy=o["control"]; x2,y2=o["end"]
-                lines.append(f'<path d="M {x1:g} {y1:g} Q {cx:g} {cy:g} {x2:g} {y2:g}" {common}/>')
-        lines.append("</svg>")
-        return "\\n".join(lines)+"\\n"
+        self.draw_grid(width, height)
 
-    def export_svg(self, objects=None):
-        objects = self.objects if objects is None else objects
-        path = filedialog.asksaveasfilename(defaultextension=".svg",
-            filetypes=[("SVG vector image","*.svg")], title="Export SVG")
-        if not path: return
-        try:
-            with open(path,"w",encoding="utf-8") as f: f.write(self._svg(objects))
-            self.status.set(f"SVG exported: {path}")
-        except OSError as e: messagebox.showerror("Export failed",str(e))
+        for structure in self.structures:
+            self.draw_structure(structure)
 
-    def export_selection(self):
-        if not self.selected:
-            messagebox.showinfo("Nothing selected","Select one or more objects first.")
-            return
-        self.export_svg([o for i,o in enumerate(self.objects) if i in self.selected])
+        self.draw_preview()
 
-    def save_project(self):
-        path = self.project_path or filedialog.asksaveasfilename(defaultextension=".draw.json",
-            filetypes=[("Drawer project","*.draw.json"),("JSON","*.json")])
-        if not path: return
-        try:
-            with open(path,"w",encoding="utf-8") as f:
-                json.dump({"format":"drawer-project","version":PROJECT_VERSION,
-                           "objects":self.objects},f,indent=2)
-            self.project_path=path
-            self.status.set(f"Project saved: {path}")
-        except OSError as e: messagebox.showerror("Save failed",str(e))
+        self.status.set(
+            f"{len(self.structures)} structures | "
+            f"Zoom: {self.zoom:.2f}x | "
+            f"Mode: {self.mode}"
+        )
 
-    def open_project(self):
-        path=filedialog.askopenfilename(filetypes=[("Drawer project","*.draw.json *.json"),
-                                                    ("JSON","*.json")])
-        if not path:return
-        try:
-            with open(path,encoding="utf-8") as f: data=json.load(f)
-            if data.get("format")!="drawer-project": raise ValueError("Not a Drawer project file.")
-            self.objects=data.get("objects",[])
-            self._validate_objects(self.objects)
-            self.selected.clear(); self.project_path=path; self.redraw()
-            self.status.set(f"Project opened: {path}")
-        except Exception as e: messagebox.showerror("Open failed",str(e))
+    def draw_grid(self, width, height):
 
-    def new_project(self):
-        if self.objects and not messagebox.askyesno("New drawing","Discard the current drawing?"):
-            return
-        self.objects=[]; self.selected.clear(); self.project_path=None; self.redraw()
+        left, top = self.screen_to_world(0, 0)
+        right, bottom = self.screen_to_world(width, height)
 
-    def _validate_objects(self, objects):
-        for o in objects:
-            if o.get("type") not in ("line","circle","curve"):
-                raise ValueError("Project contains an unsupported object.")
-            if o["type"]=="line" and not all(k in o for k in ("start","end")):
-                raise ValueError("Invalid line object.")
-            if o["type"]=="circle" and not all(k in o for k in ("center","radius")):
-                raise ValueError("Invalid circle object.")
-            if o["type"]=="curve" and not all(k in o for k in ("start","control","end")):
-                raise ValueError("Invalid curve object.")
+        spacing = GRID_SPACING
 
-    def import_svg(self):
-        path=filedialog.askopenfilename(filetypes=[("SVG files","*.svg"),("All files","*.*")])
-        if not path:return
-        try:
-            tree=ET.parse(path); root=tree.getroot()
-            imported=[]
-            for el in root.iter():
-                tag=el.tag.split("}")[-1]
-                stroke=el.attrib.get("stroke",DEFAULT_STROKE)
-                width=parse_number(el.attrib.get("stroke-width",DEFAULT_WIDTH),DEFAULT_WIDTH)
-                if tag=="line":
-                    imported.append({"type":"line",
-                        "start":[parse_number(el.get("x1")),parse_number(el.get("y1"))],
-                        "end":[parse_number(el.get("x2")),parse_number(el.get("y2"))],
-                        "stroke":stroke,"width":width})
-                elif tag=="circle":
-                    imported.append({"type":"circle",
-                        "center":[parse_number(el.get("cx")),parse_number(el.get("cy"))],
-                        "radius":parse_number(el.get("r")),"stroke":stroke,"width":width})
-                elif tag=="ellipse":
-                    # Preserve ellipse as a chain of 48 editable line segments.
-                    cx,cy=parse_number(el.get("cx")),parse_number(el.get("cy"))
-                    rx,ry=parse_number(el.get("rx")),parse_number(el.get("ry"))
-                    prev=(cx+rx,cy)
-                    for n in range(1,49):
-                        a=2*math.pi*n/48; nxt=(cx+rx*math.cos(a),cy+ry*math.sin(a))
-                        imported.append({"type":"line","start":list(prev),"end":list(nxt),
-                                         "stroke":stroke,"width":width}); prev=nxt
-                elif tag=="path" and el.get("d"):
-                    imported.extend(parse_path_data(el.get("d"),stroke,width))
-            if not imported:
-                messagebox.showinfo("Import SVG","No supported line, circle, ellipse, or path elements were found.")
+        while spacing * self.zoom < 8:
+            spacing *= 2
+
+        while spacing * self.zoom > 100:
+            spacing /= 2
+
+        x = math.floor(left / spacing) * spacing
+
+        while x <= right + spacing:
+
+            sx, _ = self.world_to_screen(x, 0)
+
+            axis = abs(x) < spacing * 1e-8
+
+            self.canvas.create_line(
+                sx, 0, sx, height,
+                fill="#aeb8c5" if axis else "#e8edf3",
+                width=2 if axis else 1
+            )
+
+            x += spacing
+
+        y = math.floor(top / spacing) * spacing
+
+        while y <= bottom + spacing:
+
+            _, sy = self.world_to_screen(0, y)
+
+            axis = abs(y) < spacing * 1e-8
+
+            self.canvas.create_line(
+                0, sy, width, sy,
+                fill="#aeb8c5" if axis else "#e8edf3",
+                width=2 if axis else 1
+            )
+
+            y += spacing
+
+    def draw_structure(self, structure):
+
+        anchor_x, anchor_y = structure["anchor"]
+
+        scale = structure.get("scale", 1.0)
+
+        geometry = structure["geometry"]
+        geometry_type = geometry["type"]
+
+        style = structure.get("style", {})
+
+        color = style.get("color", STROKE_COLOR)
+
+        line_width = max(
+            1,
+            style.get("width", STROKE_WIDTH)
+        )
+
+        def transform(point):
+
+            wx = anchor_x + point[0] * scale
+            wy = anchor_y + point[1] * scale
+
+            return self.world_to_screen(wx, wy)
+
+        if geometry_type in ("polyline", "line"):
+
+            points = [
+                transform(p)
+                for p in geometry["points"]
+            ]
+
+            if len(points) == 1:
+
+                x, y = points[0]
+
+                self.canvas.create_oval(
+                    x - 1, y - 1, x + 1, y + 1,
+                    fill=color, outline=color
+                )
+
+            elif len(points) >= 2:
+
+                coords = []
+
+                for x, y in points:
+                    coords.extend([x, y])
+
+                self.canvas.create_line(
+                    *coords,
+                    fill=color,
+                    width=line_width,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND
+                )
+
+        elif geometry_type == "circle":
+
+            center = transform([0, 0])
+
+            radius = (
+                geometry["radius"] * scale * self.zoom
+            )
+
+            cx, cy = center
+
+            self.canvas.create_oval(
+                cx - radius, cy - radius,
+                cx + radius, cy + radius,
+                outline=color,
+                width=line_width
+            )
+
+        elif geometry_type == "bezier":
+
+            points = geometry["points"]
+
+            world_points = [
+                [
+                    anchor_x + p[0] * scale,
+                    anchor_y + p[1] * scale
+                ]
+                for p in points
+            ]
+
+            curve = self.calculate_bezier(
+                world_points[0],
+                world_points[1],
+                world_points[2]
+            )
+
+            coords = []
+
+            for p in curve:
+
+                sx, sy = self.world_to_screen(*p)
+
+                coords.extend([sx, sy])
+
+            self.canvas.create_line(
+                *coords,
+                fill=color,
+                width=line_width,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND
+            )
+
+    # ==================================================
+    # DOCUMENT OPERATIONS
+    # ==================================================
+
+    def next_structure_id(self):
+
+        existing = {
+            s["id"] for s in self.structures
+        }
+
+        index = 1
+
+        while f"structure_{index}" in existing:
+            index += 1
+
+        return f"structure_{index}"
+
+    def document_data(self):
+
+        return {
+            "format": FILE_FORMAT,
+            "version": FILE_VERSION,
+
+            "camera": {
+                "center": [
+                    self.camera_x,
+                    self.camera_y
+                ],
+                "zoom": self.zoom
+            },
+
+            "structures": self.structures
+        }
+
+    def new_drawing(self):
+
+        if self.structures:
+
+            if not messagebox.askyesno(
+                "New drawing",
+                "Discard the current drawing?"
+            ):
                 return
-            # Keep SVG coordinates intact; imported items become normal editable objects.
-            self.objects.extend(imported)
-            self.selected=set(range(len(self.objects)-len(imported),len(self.objects)))
+
+        self.structures = []
+        self.current_file = None
+
+        self.camera_x = 0
+        self.camera_y = 0
+        self.zoom = 1
+
+        self.cancel_operation()
+        self.redraw()
+
+    def save_drawing(self):
+
+        if self.current_file is None:
+            return self.save_drawing_as()
+
+        try:
+
+            with open(
+                self.current_file,
+                "w",
+                encoding="utf-8"
+            ) as file:
+
+                json.dump(
+                    self.document_data(),
+                    file,
+                    indent=2
+                )
+
+        except (OSError, TypeError, ValueError) as error:
+
+            messagebox.showerror("Save failed", str(error))
+
+    def save_drawing_as(self):
+
+        filename = filedialog.asksaveasfilename(
+            defaultextension=".json",
+            filetypes=[
+                ("Drawing files", "*.json"),
+                ("All files", "*.*")
+            ],
+            initialfile="drawing.json"
+        )
+
+        if not filename:
+            return
+
+        self.current_file = Path(filename)
+        self.save_drawing()
+
+    def load_drawing(self):
+
+        filename = filedialog.askopenfilename(
+            filetypes=[
+                ("Drawing files", "*.json"),
+                ("All files", "*.*")
+            ]
+        )
+
+        if not filename:
+            return
+
+        try:
+
+            with open(
+                filename,
+                "r",
+                encoding="utf-8"
+            ) as file:
+
+                data = json.load(file)
+
+            if data.get("format") != FILE_FORMAT:
+                raise ValueError("Unsupported file format.")
+
+            if data.get("version") not in (1, 2):
+                raise ValueError("Unsupported file version.")
+
+            structures = data.get("structures")
+
+            if not isinstance(structures, list):
+                raise ValueError("Invalid structures list.")
+
+            self.validate_structures(structures)
+
+            camera = data.get("camera", {})
+
+            center = camera.get("center", [0, 0])
+            zoom = float(camera.get("zoom", 1))
+
+            if (
+                not isinstance(center, list)
+                or len(center) != 2
+                or not all(
+                    math.isfinite(float(v))
+                    for v in center
+                )
+                or not math.isfinite(zoom)
+                or not MIN_ZOOM <= zoom <= MAX_ZOOM
+            ):
+                raise ValueError("Invalid camera settings.")
+
+            self.structures = structures
+
+            self.camera_x = float(center[0])
+            self.camera_y = float(center[1])
+            self.zoom = zoom
+
+            self.current_file = Path(filename)
+
+            self.cancel_operation()
             self.redraw()
-            self.status.set(f"Imported {len(imported)} editable object(s) from {path}")
-        except Exception as e: messagebox.showerror("Import failed",str(e))
+
+        except (
+            OSError,
+            json.JSONDecodeError,
+            TypeError,
+            ValueError,
+            KeyError
+        ) as error:
+
+            messagebox.showerror("Load failed", str(error))
+
+    # ==================================================
+    # VALIDATION
+    # ==================================================
+
+    @staticmethod
+    def validate_structures(structures):
+
+        for index, structure in enumerate(structures):
+
+            if not isinstance(structure, dict):
+                raise ValueError(f"Invalid structure {index}.")
+
+            anchor = structure.get("anchor")
+
+            if (
+                not isinstance(anchor, list)
+                or len(anchor) != 2
+                or not all(
+                    math.isfinite(float(v))
+                    for v in anchor
+                )
+            ):
+                raise ValueError(f"Invalid anchor in structure {index}.")
+
+            geometry = structure.get("geometry")
+
+            if not isinstance(geometry, dict):
+                raise ValueError(f"Invalid geometry in structure {index}.")
+
+            kind = geometry.get("type")
+
+            if kind in ("polyline", "line"):
+
+                points = geometry.get("points")
+
+                if not isinstance(points, list) or not points:
+                    raise ValueError(f"Invalid points in structure {index}.")
+
+                for point in points:
+                    if (
+                        not isinstance(point, list)
+                        or len(point) != 2
+                        or not all(
+                            math.isfinite(float(v))
+                            for v in point
+                        )
+                    ):
+                        raise ValueError(f"Invalid point in structure {index}.")
+
+                if kind == "line" and len(points) != 2:
+                    raise ValueError(f"Invalid line in structure {index}.")
+
+            elif kind == "circle":
+
+                radius = float(geometry.get("radius", 0))
+
+                if not math.isfinite(radius) or radius <= 0:
+                    raise ValueError(f"Invalid circle in structure {index}.")
+
+            elif kind == "bezier":
+
+                points = geometry.get("points")
+
+                if not isinstance(points, list) or len(points) != 3:
+                    raise ValueError(f"Invalid curve in structure {index}.")
+
+                for point in points:
+                    if (
+                        not isinstance(point, list)
+                        or len(point) != 2
+                        or not all(
+                            math.isfinite(float(v))
+                            for v in point
+                        )
+                    ):
+                        raise ValueError(f"Invalid curve point in structure {index}.")
+
+            else:
+                raise ValueError(
+                    f"Unsupported geometry type: {kind}"
+                )
+
+            scale = float(structure.get("scale", 1))
+
+            if not math.isfinite(scale) or scale <= 0:
+                raise ValueError(f"Invalid scale in structure {index}.")
+
+    # ==================================================
+    # CANCEL OPERATIONS
+    # ==================================================
+
+    def cancel_operation(self):
+
+        self.operation_points = []
+        self.current_stroke = None
+        self.pending_import = None
+
+        self.redraw()
 
 
 def main():
-    root=tk.Tk()
-    Drawer(root)
+
+    root = tk.Tk()
+
+    app = DrawerApp(root)
+
     root.mainloop()
 
 
-if __name__=="__main__":
+if __name__ == "__main__":
     main()
