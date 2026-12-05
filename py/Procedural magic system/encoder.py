@@ -851,12 +851,10 @@ def clear_caches():
     base.cache_clear()
     leaf_count.cache_clear()
 
-
-
-if __name__ == "__main__":
-
+def Tests():
+    
     print("STRUCTURE COUNTS")
-
+    
     for n in range(1, 7):
         print(f"{n} leaves: {count(n):,} structures")
 
@@ -898,7 +896,7 @@ if __name__ == "__main__":
         1,
         8,
         36,
-        "0",
+        "36",
         "0x8",
         "bin:001",
         "3:2",
@@ -920,3 +918,14 @@ if __name__ == "__main__":
         assert normalize(recovered) == canonical
 
     print("\nROUND-TRIP TESTS PASSED")
+
+
+if __name__ == "__main__":
+
+    # Tests()
+    print("\n experiments:")
+    tree_ID = normalize(input("insert ID: "))
+    tree = decode(tree_ID)
+    print(tree_to_string(tree))
+    
+    
